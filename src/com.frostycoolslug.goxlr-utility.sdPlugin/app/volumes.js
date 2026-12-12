@@ -17,9 +17,9 @@ function createEncoderVolumeMonitor(context, settings) {
 
     if (encoderVolumeMonitors[context] !== undefined) {
         encoderVolumeMonitors[context].destroy();
-        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b);
+        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b, settings.press);
     } else {
-        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b);
+        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b, settings.press);
     }
     encoderVolumeMonitors[context].setState();
 }
@@ -33,6 +33,7 @@ class EncoderVolumeMonitor {
     mix = undefined;
     channel_a = undefined;
     channel_b = undefined;
+    press = undefined;
 
     monitor_a = undefined;
     monitor_b = undefined;
@@ -40,8 +41,9 @@ class EncoderVolumeMonitor {
 
     #event_handle = () => {};
 
-    constructor(context, serial, mix, channel_a, channel_b) {
+    constructor(context, serial, mix, channel_a, channel_b, press) {
         this.context = context;
+        this.press = press;
         this.serial = serial;
         this.mix = mix;
         this.channel_a = channel_a;
@@ -120,9 +122,10 @@ class EncoderVolumeMonitor {
         }
 
         let percent = Math.round(((volume / 255) * 100));
+        let value = (this.press !== "mix" && volume === 0) ? "Muted" : percent + "%";
         $SD.setFeedback(this.context, {
             title: title,
-            value: percent + "%",
+            value: value,
             indicator: {
                 value: percent,
             }
@@ -199,6 +202,12 @@ changeVolume.onKeyUp(({action, context, device, event, payload}) => {
 });
 
 changeVolume.onDialUp(({action, context, device, event, payload}) => {
+    // Pressing the dial mutes / unmutes by default; switching the mix is opt-in
+    if (payload.settings.press !== "mix") {
+        toggleEncoderMute(context, payload.settings);
+        return;
+    }
+
     // Ok, we're going to change the setting here and flip our mix if supported
     let serial = payload.settings.serial;
     let mix = payload.settings.mix;
@@ -244,6 +253,63 @@ changeVolume.onDialUp(({action, context, device, event, payload}) => {
         $SD.getSettings(context);
     }
 });
+
+// Tapping the touch strip mutes / unmutes, unless the dial is set to switch the mix on press
+changeVolume.onTouchTap(({action, context, device, event, payload}) => {
+    if (payload.settings.press !== "mix") {
+        toggleEncoderMute(context, payload.settings);
+    }
+});
+
+// Work out which channel this encoder controls, and its current volume
+function resolveEncoderTarget(settings) {
+    let serial = settings.serial;
+    let mix = settings.mix;
+    let channel_a = ChannelNameReadable[settings.channel];
+    let channel_b = ChannelNameReadable[settings["sub-channel"]];
+
+    let submix_supported = status.mixers[serial].levels.submix_supported === true;
+    let submix_enabled = (status.mixers[serial].levels.submix !== null);
+
+    if (submix_supported && submix_enabled && mix === "B") {
+        return { serial: serial, channel: channel_b, sub: true, current: status.mixers[serial].levels.submix.inputs[channel_b].volume };
+    }
+    let channel = (mix === "B") ? channel_b : channel_a;
+    return { serial: serial, channel: channel, sub: false, current: status.mixers[serial].levels.volumes[channel] };
+}
+
+// The GoXLR has no mute for outputs (Headphones, Line Out), so mute here means: remember the
+// current level, set it to 0, and restore the remembered level on the next press.
+function toggleEncoderMute(context, settings) {
+    if (!websocket.is_connected()) {
+        console.warn("Not Connected to Utility, Unable to Execute");
+        $SD.showAlert(context);
+        return;
+    }
+    if (status === undefined || status.mixers[settings.serial] === undefined) {
+        console.warn("Mixer isn't present, unable to perform action");
+        $SD.showAlert(context);
+        return;
+    }
+
+    let target = resolveEncoderTarget(settings);
+    let newVolume;
+    if (target.current > 0) {
+        settings.muted_volume = target.current;
+        newVolume = 0;
+    } else {
+        // Restore the remembered level, or 50% if we never stored one
+        newVolume = (settings.muted_volume > 0) ? settings.muted_volume : 128;
+        delete settings.muted_volume;
+    }
+    $SD.setSettings(context, settings);
+
+    if (target.sub) {
+        sendSubVolume(target.serial, target.channel, newVolume);
+    } else {
+        sendVolume(target.serial, target.channel, newVolume);
+    }
+}
 
 // This is incredibly similar to the button press above, but with some tiny changes
 changeVolume.onDialRotate(({action, context, device, event, payload}) => {

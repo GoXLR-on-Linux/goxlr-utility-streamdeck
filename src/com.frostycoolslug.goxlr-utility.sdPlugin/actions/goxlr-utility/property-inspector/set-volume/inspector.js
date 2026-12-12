@@ -68,6 +68,9 @@ function loadSettings() {
         // We're attached to a button, so pop up things relevant..
         document.querySelector("#mode").classList.remove("hidden");
         document.querySelector("#volume-wrapper").classList.remove("hidden");
+    } else {
+        // We're attached to a dial, so offer the press / tap behaviour
+        document.querySelector("#press-wrapper").classList.remove("hidden");
     }
 
     let submix_supported = device.mixers[current_mixer].levels.submix_supported === true;
@@ -95,6 +98,11 @@ function loadSettings() {
 document.querySelector("#mixers").addEventListener('change', (e) => {
     loadSettings();
 
+    pluginSettings = Utils.getFormValue(document.querySelector("#volume-form"));
+    $PI.setSettings(pluginSettings);
+});
+
+document.querySelector("#press").addEventListener('change', (e) => {
     pluginSettings = Utils.getFormValue(document.querySelector("#volume-form"));
     $PI.setSettings(pluginSettings);
 });
