@@ -1,6 +1,40 @@
 const changeVolume = new Action('com.frostycoolslug.goxlr-utility.volume');
 const encoderVolumeMonitors = {};
 
+// Mute is "volume 0 + remember the level". The remembered level is kept here (and mirrored into the
+// action's settings so it survives a restart). While muted, turning the dial changes the remembered
+// level, so you can unmute at a different volume.
+const DEFAULT_MUTE_COLOR = "#e5534b";
+const UNMUTED_COLOR = "#ffffff";
+const mutedLevels = {};
+// Set once the channel has actually been seen at 0 after muting, so an update that arrives before the
+// mute lands isn't mistaken for the volume being raised elsewhere.
+const mutedSeen = {};
+
+function getMutedLevel(context, settings) {
+    if (mutedLevels[context] === undefined && settings !== undefined && typeof settings.muted_volume === "number") {
+        mutedLevels[context] = settings.muted_volume;
+    }
+    return mutedLevels[context];
+}
+
+function setMutedLevel(context, settings, level) {
+    delete mutedSeen[context];
+    if (level === undefined) {
+        delete mutedLevels[context];
+        delete settings.muted_volume;
+    } else {
+        mutedLevels[context] = level;
+        settings.muted_volume = level;
+    }
+    $SD.setSettings(context, settings);
+}
+
+function muteColor(settings) {
+    let colour = settings !== undefined ? settings.muteColor : undefined;
+    return (typeof colour === "string" && /^#[0-9a-fA-F]{6}$/.test(colour)) ? colour : DEFAULT_MUTE_COLOR;
+}
+
 // External handlers for if the device disappears, or we're not connected..
 function encoderVolumeMonitorExternalStateChange() {
     // We should never fully remove the mute monitors, so that when the connection comes back we can reestablish them..
@@ -17,9 +51,9 @@ function createEncoderVolumeMonitor(context, settings) {
 
     if (encoderVolumeMonitors[context] !== undefined) {
         encoderVolumeMonitors[context].destroy();
-        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b);
+        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b, settings.press, settings);
     } else {
-        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b);
+        encoderVolumeMonitors[context] = new EncoderVolumeMonitor(context, serial, mix, channel_a, channel_b, settings.press, settings);
     }
     encoderVolumeMonitors[context].setState();
 }
@@ -33,6 +67,8 @@ class EncoderVolumeMonitor {
     mix = undefined;
     channel_a = undefined;
     channel_b = undefined;
+    press = undefined;
+    settings = undefined;
 
     monitor_a = undefined;
     monitor_b = undefined;
@@ -40,8 +76,10 @@ class EncoderVolumeMonitor {
 
     #event_handle = () => {};
 
-    constructor(context, serial, mix, channel_a, channel_b) {
+    constructor(context, serial, mix, channel_a, channel_b, press, settings) {
         this.context = context;
+        this.press = press;
+        this.settings = settings;
         this.serial = serial;
         this.mix = mix;
         this.channel_a = channel_a;
@@ -119,13 +157,26 @@ class EncoderVolumeMonitor {
             volume = status.mixers[this.serial].levels.submix.inputs[ChannelNameReadable[this.channel_b]].volume;
         }
 
-        let percent = Math.round(((volume / 255) * 100));
+        let muteEnabled = this.press !== "mix";
+        let remembered = getMutedLevel(this.context, this.settings);
+        if (remembered !== undefined && volume === 0) {
+            mutedSeen[this.context] = true;
+        }
+        if (remembered !== undefined && volume > 0 && mutedSeen[this.context]) {
+            // Volume was raised somewhere else (GoXLR app, another action), so we're no longer muted
+            setMutedLevel(this.context, this.settings, undefined);
+            remembered = undefined;
+        }
+
+        let muted = muteEnabled && volume === 0;
+        // While muted, the bar shows the level that unmuting will restore
+        let shown = (muted && remembered !== undefined) ? remembered : volume;
+        let percent = Math.round(((shown / 255) * 100));
+        let colour = muted ? muteColor(this.settings) : UNMUTED_COLOR;
         $SD.setFeedback(this.context, {
             title: title,
-            value: percent + "%",
-            indicator: {
-                value: percent,
-            }
+            value: { value: muted ? "Muted" : percent + "%", color: colour },
+            indicator: { value: percent, bar_fill_c: colour }
         });
     }
 }
@@ -199,6 +250,12 @@ changeVolume.onKeyUp(({action, context, device, event, payload}) => {
 });
 
 changeVolume.onDialUp(({action, context, device, event, payload}) => {
+    // Pressing the dial mutes / unmutes by default; switching the mix is opt-in
+    if (payload.settings.press !== "mix") {
+        toggleEncoderMute(context, payload.settings);
+        return;
+    }
+
     // Ok, we're going to change the setting here and flip our mix if supported
     let serial = payload.settings.serial;
     let mix = payload.settings.mix;
@@ -245,6 +302,63 @@ changeVolume.onDialUp(({action, context, device, event, payload}) => {
     }
 });
 
+// Tapping the touch strip mutes / unmutes, unless the dial is set to switch the mix on press
+changeVolume.onTouchTap(({action, context, device, event, payload}) => {
+    if (payload.settings.press !== "mix") {
+        toggleEncoderMute(context, payload.settings);
+    }
+});
+
+// Work out which channel this encoder controls, and its current volume
+function resolveEncoderTarget(settings) {
+    let serial = settings.serial;
+    let mix = settings.mix;
+    let channel_a = ChannelNameReadable[settings.channel];
+    let channel_b = ChannelNameReadable[settings["sub-channel"]];
+
+    let submix_supported = status.mixers[serial].levels.submix_supported === true;
+    let submix_enabled = (status.mixers[serial].levels.submix !== null);
+
+    if (submix_supported && submix_enabled && mix === "B") {
+        return { serial: serial, channel: channel_b, sub: true, current: status.mixers[serial].levels.submix.inputs[channel_b].volume };
+    }
+    let channel = (mix === "B") ? channel_b : channel_a;
+    return { serial: serial, channel: channel, sub: false, current: status.mixers[serial].levels.volumes[channel] };
+}
+
+// The GoXLR has no mute for outputs (Headphones, Line Out), so mute here means: remember the
+// current level, set it to 0, and restore the remembered level on the next press.
+function toggleEncoderMute(context, settings) {
+    if (!websocket.is_connected()) {
+        console.warn("Not Connected to Utility, Unable to Execute");
+        $SD.showAlert(context);
+        return;
+    }
+    if (status === undefined || status.mixers[settings.serial] === undefined) {
+        console.warn("Mixer isn't present, unable to perform action");
+        $SD.showAlert(context);
+        return;
+    }
+
+    let target = resolveEncoderTarget(settings);
+    let newVolume;
+    if (target.current > 0) {
+        setMutedLevel(context, settings, target.current);
+        newVolume = 0;
+    } else {
+        // Restore the remembered level (which may have been changed while muted), or 50% if there isn't one
+        let remembered = getMutedLevel(context, settings);
+        newVolume = (remembered > 0) ? remembered : 128;
+        setMutedLevel(context, settings, undefined);
+    }
+
+    if (target.sub) {
+        sendSubVolume(target.serial, target.channel, newVolume);
+    } else {
+        sendVolume(target.serial, target.channel, newVolume);
+    }
+}
+
 // This is incredibly similar to the button press above, but with some tiny changes
 changeVolume.onDialRotate(({action, context, device, event, payload}) => {
     // Toggle the Setting..
@@ -287,6 +401,17 @@ changeVolume.onDialRotate(({action, context, device, event, payload}) => {
             current =  status.mixers[serial].levels.volumes[channel];
         }
 
+        // Muted: change the level that unmuting will restore, and leave the channel silent
+        let remembered = getMutedLevel(context, payload.settings);
+        if (payload.settings.press !== "mix" && current === 0 && remembered !== undefined) {
+            setMutedLevel(context, payload.settings, Math.min(Math.max(remembered + adjustment, 0), 255));
+            if (encoderVolumeMonitors[context] !== undefined) {
+                encoderVolumeMonitors[context].settings = payload.settings;
+                encoderVolumeMonitors[context].setState();
+            }
+            return;
+        }
+
         // We ignore 'mode' in this configuration, adjust and clamp..
         let newVolume = current + adjustment;
         newVolume = Math.min(Math.max(newVolume, 0), 255);
@@ -318,6 +443,8 @@ changeVolume.onWillDisappear(({action, event, context, device, payload}) => {
         encoderVolumeMonitors[context].destroy();
         delete encoderVolumeMonitors[context];
     }
+    delete mutedLevels[context];
+    delete mutedSeen[context];
 });
 
 function setupEncoder(context, payload) {
